@@ -48,15 +48,13 @@ raw event by ``frame.id`` the moment its frame is consumed, so our buffer stays
 proportional to in-flight (not total) frames. If a future crewai release makes
 frame retention opt-out, revisit the session consumption in ``endpoint.py``.
 
-SWAPPABLE EMISSION SHAPE: CrewAI is currently
-the only integration emitting TEXT_MESSAGE_CHUNK / TOOL_CALL_CHUNK (chunks)
-rather than the START/CONTENT/END triples the six other integrations emit. That
-final choice belongs to a Parity-lane ticket, not this migration. The translator
-therefore routes LLM text / LLM-tool-call emission through a single
-``emission_shape`` strategy that DEFAULTS to ``"chunks"`` so this migration is
-byte-for-byte behavior-preserving on that channel. The ``"triples"`` strategy is
-a deliberate NotImplementedError placeholder — the Parity ticket owns wiring it
-up and flipping the default.
+EMISSION SHAPE: LLM text / tool-call output ships as START/CONTENT/END triples by
+default, the canonical discrete form any AG-UI consumer can apply without a
+chunk-transform stage. ``emission_shape="chunks"`` opts back into the previous
+CHUNK form. The message / tool-call open-close lifecycle lives in a shared
+``EmissionShaper`` so both transports emit the same shape; STEP lifecycle is owned
+separately by the attribution ``BoundaryTracker``. Under ``"chunks"`` the shaper is
+an identity passthrough, so that mode is byte-for-byte the previous behaviour.
 
 MCP EVENTS are the ONE exception to "chunks-only": crewai's discrete
 MCP tool executions (name + full args + result arrive together, not streamed)
@@ -70,6 +68,7 @@ the streaming LLM text / tool-call channel); see the wire-shape note in
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -81,7 +80,13 @@ from ag_ui.core import (
 from ag_ui.core.events import (
     RawEvent,
     TextMessageChunkEvent,
+    TextMessageStartEvent,
+    TextMessageContentEvent,
+    TextMessageEndEvent,
     ToolCallChunkEvent,
+    ToolCallStartEvent,
+    ToolCallArgsEvent,
+    ToolCallEndEvent,
     StepFinishedEvent,
     MessagesSnapshotEvent,
     StateSnapshotEvent,
@@ -165,6 +170,206 @@ def _agent_role(event: Any) -> str:
     return _coerce_name(role, "agent")
 
 
+class EmissionShaper:
+    """Message- and tool-call-level open/close state for START/CONTENT/END triples.
+
+    Shared by both transports so the wire shape never depends on which runs: the
+    StreamFrame translator delegates its text / tool handling here, and the legacy
+    driver runs its already-wire events through :meth:`reshape`. STEP lifecycle is
+    NOT handled here — the attribution ``BoundaryTracker`` owns it. Under
+    ``"chunks"`` every method is an identity passthrough.
+    """
+
+    def __init__(
+        self,
+        shape: str = "triples",
+        *,
+        thread_id: str | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        if shape not in _SUPPORTED_EMISSION_SHAPES:
+            raise ValueError(
+                f"Unknown emission_shape {shape!r}; "
+                f"expected one of {sorted(_SUPPORTED_EMISSION_SHAPES)}"
+            )
+        self.shape = shape
+        self._thread_id = thread_id
+        self._run_id = run_id
+        self._text_open = False
+        self._open_message_id: str | None = None
+        self._open_tool_calls: list[str] = []
+        self._closed_tool_calls: set[str] = set()
+
+    @property
+    def open_tool_calls(self) -> tuple[str, ...]:
+        return tuple(self._open_tool_calls)
+
+    def text(self, event: Any) -> list[Any]:
+        message_id = getattr(event, "message_id", None)
+        role = getattr(event, "role", None)
+        delta = getattr(event, "delta", None)
+        if self.shape == "chunks":
+            return [
+                TextMessageChunkEvent(
+                    type=EventType.TEXT_MESSAGE_CHUNK,
+                    message_id=message_id,
+                    role=role,
+                    delta=delta,
+                )
+            ]
+        out: list[Any] = []
+        # A different message id, or an open tool call, is a sequence boundary.
+        if (
+            self._text_open and message_id is not None
+            and message_id != self._open_message_id
+        ) or self._open_tool_calls:
+            out.extend(self.flush())
+        if not self._text_open:
+            self._text_open = True
+            # message_id is a required str on the triple events; a producer that
+            # omits it (litellm always sets it, but the shaper is a public seam)
+            # gets a generated id so START/CONTENT/END stay valid and paired.
+            self._open_message_id = message_id or uuid.uuid4().hex
+            out.append(
+                TextMessageStartEvent(
+                    type=EventType.TEXT_MESSAGE_START,
+                    message_id=self._open_message_id,
+                    role=role or "assistant",
+                )
+            )
+        if delta is not None:
+            out.append(
+                TextMessageContentEvent(
+                    type=EventType.TEXT_MESSAGE_CONTENT,
+                    message_id=self._open_message_id,
+                    delta=delta,
+                )
+            )
+        return out
+
+    def tool(self, event: Any) -> list[Any]:
+        tool_call_id = getattr(event, "tool_call_id", None)
+        tool_call_name = getattr(event, "tool_call_name", None)
+        delta = getattr(event, "delta", None)
+        if self.shape == "chunks":
+            return [
+                ToolCallChunkEvent(
+                    type=EventType.TOOL_CALL_CHUNK,
+                    tool_call_id=tool_call_id,
+                    tool_call_name=tool_call_name,
+                    delta=delta,
+                    parent_message_id=getattr(event, "parent_message_id", None),
+                )
+            ]
+        out: list[Any] = []
+        if self._text_open:
+            out.extend(self.flush(tools=False))
+        if tool_call_id is not None and tool_call_id in self._open_tool_calls:
+            if delta is not None:
+                out.append(
+                    ToolCallArgsEvent(
+                        type=EventType.TOOL_CALL_ARGS,
+                        tool_call_id=tool_call_id,
+                        delta=delta,
+                    )
+                )
+            return out
+        if tool_call_id is not None and tool_call_id in self._closed_tool_calls:
+            _LOGGER.error(
+                "ag-ui-crewai dropped a TOOL_CALL_CHUNK for the already-closed call "
+                "%r: reopening it would duplicate the tool call client-side "
+                "(thread=%s run=%s)",
+                tool_call_id,
+                self._thread_id,
+                self._run_id,
+            )
+            return out
+        if tool_call_id is None or tool_call_name is None:
+            _LOGGER.error(
+                "ag-ui-crewai dropped a TOOL_CALL_CHUNK with no open call to attach "
+                "to: the first chunk must carry tool_call_id and tool_call_name "
+                "(got id=%r name=%r, thread=%s run=%s)",
+                tool_call_id,
+                tool_call_name,
+                self._thread_id,
+                self._run_id,
+            )
+            return out
+        self._open_tool_calls.append(tool_call_id)
+        out.append(
+            ToolCallStartEvent(
+                type=EventType.TOOL_CALL_START,
+                tool_call_id=tool_call_id,
+                tool_call_name=tool_call_name,
+                parent_message_id=getattr(event, "parent_message_id", None),
+            )
+        )
+        if delta is not None:
+            out.append(
+                ToolCallArgsEvent(
+                    type=EventType.TOOL_CALL_ARGS,
+                    tool_call_id=tool_call_id,
+                    delta=delta,
+                )
+            )
+        return out
+
+    def flush(self, *, tools: bool = True) -> list[Any]:
+        """Close the open text message, and (when ``tools``) the open tool calls."""
+        if self.shape == "chunks":
+            return []
+        out: list[Any] = []
+        if self._text_open:
+            out.append(
+                TextMessageEndEvent(
+                    type=EventType.TEXT_MESSAGE_END,
+                    message_id=self._open_message_id,
+                )
+            )
+            self._text_open = False
+            self._open_message_id = None
+        if tools and self._open_tool_calls:
+            for tool_call_id in reversed(self._open_tool_calls):
+                out.append(
+                    ToolCallEndEvent(
+                        type=EventType.TOOL_CALL_END, tool_call_id=tool_call_id
+                    )
+                )
+                self._closed_tool_calls.add(tool_call_id)
+            self._open_tool_calls = []
+        return out
+
+    def reshape(self, event: Any) -> list[Any]:
+        """Reshape one already-wire event (the legacy driver's queue output).
+
+        Chunk events become triples; a boundary event flushes the open message /
+        tool sequence first, so the legacy transport emits the same shape as the
+        StreamFrame path. STEP events pass through (the listener already emits the
+        attributed steps) after a flush. Passthrough under ``"chunks"``.
+        """
+        if self.shape == "chunks":
+            return [event]
+        event_type = getattr(event, "type", None)
+        if event_type == EventType.TEXT_MESSAGE_CHUNK:
+            return self.text(event)
+        if event_type == EventType.TOOL_CALL_CHUNK:
+            return self.tool(event)
+        if event_type == EventType.MESSAGES_SNAPSHOT:
+            # Only the method-finish path emits this; its message + tool calls are
+            # complete, so a full flush closes tools BEFORE the snapshot.
+            return [*self.flush(), event]
+        if event_type in (EventType.STATE_SNAPSHOT, EventType.CUSTOM):
+            # Progressive side-channel: close an open TEXT message, keep tools open.
+            return [*self.flush(tools=False), event]
+        if event_type in (
+            EventType.STEP_STARTED,
+            EventType.STEP_FINISHED,
+            EventType.RUN_FINISHED,
+        ):
+            return [*self.flush(), event]
+        return [event]
+
+
 class StreamFrameTranslator:
     """Stateless-ish mapper from a RAW crewai/bridge event to AG-UI events.
 
@@ -186,7 +391,7 @@ class StreamFrameTranslator:
         thread_id: str,
         run_id: str,
         state_provider: Callable[[], Any],
-        emission_shape: str = "chunks",
+        emission_shape: str = "triples",
     ) -> None:
         if emission_shape not in _SUPPORTED_EMISSION_SHAPES:
             raise ValueError(
@@ -197,6 +402,10 @@ class StreamFrameTranslator:
         self._run_id = run_id
         self._state_provider = state_provider
         self.emission_shape = emission_shape
+        # Message / tool-call triple lifecycle (STEP lifecycle is the tracker's).
+        self._shaper = EmissionShaper(
+            emission_shape, thread_id=thread_id, run_id=run_id
+        )
         # One ordered boundary stack per run, driven in emit order by
         # ``translate``: ``enter`` on a start frame, ``exit`` on the matching
         # finish, ``drain_all`` at run end so every STEP_STARTED is closed.
@@ -244,10 +453,10 @@ class StreamFrameTranslator:
                 # a run that never opened.
                 return []
             self._run_finished_emitted = True
-            # Close every STEP_STARTED still open before RUN_FINISHED so a
-            # boundary whose finish frame never arrived does not dangle.
-            # ``drain_all`` returns them deepest-first for balanced closes.
-            events: list[Any] = [
+            # Close open message / tool sequences, then every STEP still open,
+            # before RUN_FINISHED (``drain_all`` returns steps deepest-first).
+            events: list[Any] = list(self._shaper.flush())
+            events += [
                 step_finished_event(b) for b in self._tracker.drain_all()
             ]
             events.append(
@@ -259,24 +468,27 @@ class StreamFrameTranslator:
             )
             return events
         if event_type == _METHOD_STARTED:
-            return self._method_started_events(event)
+            return [*self._shaper.flush(), *self._method_started_events(event)]
         if event_type == _METHOD_FINISHED:
-            return self._method_finished_events(event)
+            return [*self._shaper.flush(), *self._method_finished_events(event)]
         if event_type == _METHOD_FAILED:
             # Close the method boundary so a failed flow method (the flow may
             # continue) does not leave a dangling STEP_STARTED. No snapshots.
             method_name = _coerce_name(getattr(event, "method_name", None), "method")
-            return self._close_boundaries(
-                self._tracker.exit(FLOW_METHOD, method_name), _METHOD_FAILED
-            )
+            return [
+                *self._shaper.flush(),
+                *self._close_boundaries(
+                    self._tracker.exit(FLOW_METHOD, method_name), _METHOD_FAILED
+                ),
+            ]
         if event_type == _CREW_STARTED:
-            return self._crew_started_events(event)
+            return [*self._shaper.flush(), *self._crew_started_events(event)]
         if event_type in (_CREW_COMPLETED, _CREW_FAILED):
-            return self._crew_finished_events(event)
+            return [*self._shaper.flush(), *self._crew_finished_events(event)]
         if event_type == _AGENT_STARTED:
-            return self._agent_started_events(event)
+            return [*self._shaper.flush(), *self._agent_started_events(event)]
         if event_type in (_AGENT_COMPLETED, _AGENT_ERROR):
-            return self._agent_finished_events(event)
+            return [*self._shaper.flush(), *self._agent_finished_events(event)]
 
         # crewai's first-class MCP events (crewai >= 1.4). Emitted with
         # the agent/crew as source (not the flow), so the driver's sink parks
@@ -288,23 +500,25 @@ class StreamFrameTranslator:
         # Bridge-emitted events carry the AG-UI EventType string as ``.type``
         # and the verbatim payload on typed attributes (no ``to_serializable``).
         if event_type == EventType.TEXT_MESSAGE_CHUNK:
-            return self._text_events(event)
+            return self._shaper.text(event)
         if event_type == EventType.TOOL_CALL_CHUNK:
-            return self._tool_events(event)
+            return self._shaper.tool(event)
         if event_type == EventType.CUSTOM:
             return [
+                *self._shaper.flush(tools=False),
                 CustomEvent(
                     type=EventType.CUSTOM,
                     name=getattr(event, "name", None),
                     value=getattr(event, "value", None),
-                )
+                ),
             ]
         if event_type == EventType.STATE_SNAPSHOT:
             return [
+                *self._shaper.flush(tools=False),
                 StateSnapshotEvent(
                     type=EventType.STATE_SNAPSHOT,
                     snapshot=getattr(event, "snapshot", None),
-                )
+                ),
             ]
 
         # crewai native llm / tools / messages / lifecycle events and internal
@@ -324,10 +538,10 @@ class StreamFrameTranslator:
         """
         if self._run_started_emitted and not self._run_finished_emitted:
             self._run_finished_emitted = True
-            # Same drain-before-terminal discipline as the ``flow_finished``
-            # branch: close every open boundary (deepest-first) so the client
-            # never sees a dangling STEP_STARTED.
-            events: list[Any] = [
+            # Same drain-before-terminal discipline as ``flow_finished``: close
+            # message / tool sequences, then every open boundary (deepest-first).
+            events: list[Any] = list(self._shaper.flush())
+            events += [
                 step_finished_event(b) for b in self._tracker.drain_all()
             ]
             events.append(
@@ -477,45 +691,13 @@ class StreamFrameTranslator:
             )
         return events
 
-    # -- emission-shape strategy (default "chunks") -----------------------
+    def close_pending(self) -> list[Any]:
+        """Close open message / tool sequences before a terminal RUN_ERROR.
 
-    def _text_events(self, event: Any) -> list[Any]:
-        if self.emission_shape == "chunks":
-            return [
-                TextMessageChunkEvent(
-                    type=EventType.TEXT_MESSAGE_CHUNK,
-                    message_id=getattr(event, "message_id", None),
-                    role=getattr(event, "role", None),
-                    delta=getattr(event, "delta", None),
-                )
-            ]
-        # TODO(Parity lane): emit TEXT_MESSAGE_START / _CONTENT / _END
-        # triples here to match the other six integrations. Do NOT flip the
-        # default in this migration (it must stay behavior-preserving on the
-        # wire).
-        raise NotImplementedError(
-            "emission_shape='triples' is a Parity-lane placeholder; "
-            "the StreamFrame migration ships the behavior-preserving "
-            "'chunks' shape only."
-        )
-
-    def _tool_events(self, event: Any) -> list[Any]:
-        if self.emission_shape == "chunks":
-            return [
-                ToolCallChunkEvent(
-                    type=EventType.TOOL_CALL_CHUNK,
-                    tool_call_id=getattr(event, "tool_call_id", None),
-                    tool_call_name=getattr(event, "tool_call_name", None),
-                    delta=getattr(event, "delta", None),
-                )
-            ]
-        # TODO(Parity lane): TOOL_CALL_START / _ARGS / _END triples — see
-        # the note in ``_text_events``.
-        raise NotImplementedError(
-            "emission_shape='triples' is a Parity-lane placeholder; "
-            "the StreamFrame migration ships the behavior-preserving "
-            "'chunks' shape only."
-        )
+        Open STEPS are deliberately left open: the error is the explanation, and
+        claiming a step finished when it did not would be a lie on the wire.
+        """
+        return self._shaper.flush()
 
 
 # Event types the translator recognises. Used to decide whether an event is
@@ -527,11 +709,13 @@ _RECOGNIZED_EVENT_TYPES = frozenset(
         _FLOW_FINISHED,
         _METHOD_STARTED,
         _METHOD_FINISHED,
+        _METHOD_FAILED,
         EventType.TEXT_MESSAGE_CHUNK,
         EventType.TOOL_CALL_CHUNK,
         EventType.CUSTOM,
         EventType.STATE_SNAPSHOT,
     }
+    | CREW_AGENT_LIFECYCLE_TYPES
 )
 
 # Source tag on emitted RAW events, so a consumer can tell CrewAI passthrough apart
@@ -556,8 +740,15 @@ def log_raw_loss(message: str, *args: Any) -> None:
 
 
 def is_recognized_event(event: Any) -> bool:
-    """True when the translator maps this event, so RAW must not duplicate it."""
-    return getattr(event, "type", None) in _RECOGNIZED_EVENT_TYPES
+    """True when the translator maps this event, so RAW must not duplicate it.
+
+    Includes the crew/agent lifecycle and MCP events that ``translate`` maps: with
+    ``emit_raw_events`` on, a recognized event must NOT also be mirrored as RAW.
+    """
+    return (
+        getattr(event, "type", None) in _RECOGNIZED_EVENT_TYPES
+        or is_mcp_event(event)
+    )
 
 
 def raw_event_for(event: Any) -> RawEvent | None:

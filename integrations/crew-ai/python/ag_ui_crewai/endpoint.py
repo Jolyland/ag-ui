@@ -32,8 +32,16 @@ from ._capabilities import (
     reset_stream_sinks,
 )
 from ._checkpoint import build_checkpoint_kwargs
-from ._frames import StreamFrameTranslator, CREW_AGENT_LIFECYCLE_TYPES
-from ._config import resolve_emit_raw_events as _resolve_emit_raw_events
+from ._frames import (
+    CREW_AGENT_LIFECYCLE_TYPES,
+    EmissionShaper,
+    StreamFrameTranslator,
+)
+from ._config import (
+    DEFAULT_EMISSION_SHAPE as _DEFAULT_EMISSION_SHAPE,
+    resolve_emission_shape as _resolve_emission_shape,
+    resolve_emit_raw_events as _resolve_emit_raw_events,
+)
 from ._frames import is_recognized_event, log_raw_loss, raw_event_for
 from .mcp import is_mcp_event, register_mcp_listeners, translate_mcp_event
 from .attribution import flat_method_attribution
@@ -1032,6 +1040,10 @@ class FastAPICrewFlowEventListener(_EventListenerBase):
                     tool_call_id=event.tool_call_id,
                     tool_call_name=event.tool_call_name,
                     delta=event.delta,
+                    # Forwarded so the shaper can stamp TOOL_CALL_START.parentMessageId
+                    # on the legacy transport too; without it the client renders each
+                    # tool call as a separate assistant message.
+                    parent_message_id=getattr(event, "parent_message_id", None),
                 )
             )
         @crewai_event_bus.on(BridgedCustomEvent)
@@ -1209,6 +1221,7 @@ async def _run_flow_event_stream(
     timeout: float | None,
     checkpoint_kwargs: dict | None = None,
     emit_raw_events: bool = False,
+    emission_shape: str = _DEFAULT_EMISSION_SHAPE,
 ):
     """Drive a single flow kickoff and yield encoded AG-UI events.
 
@@ -1242,6 +1255,13 @@ async def _run_flow_event_stream(
     # main ``try:`` block, the registered queue is orphaned — nothing deletes
     # it. Wrap both in a narrow ``try/except`` that ``delete_queue``'s on
     # failure so the registration is symmetric.
+    # One shaper for the whole run: the legacy listener enqueues final wire events
+    # (chunks + lifecycle), and ``shaper.reshape`` turns them into the same shape
+    # the StreamFrame path emits, so the wire shape never depends on the transport.
+    shaper = EmissionShaper(
+        emission_shape, thread_id=input_data.thread_id, run_id=input_data.run_id
+    )
+
     queue = await create_queue(flow_copy)
     try:
         token = flow_context.set(flow_copy)
@@ -1364,12 +1384,13 @@ async def _run_flow_event_stream(
                         # for today's extras events (StepStarted,
                         # MessagesSnapshot, ...) since they don't declare the
                         # fields.
-                        _stamp_correlation_ids(
-                            item_local,
-                            thread_id=input_data.thread_id,
-                            run_id=input_data.run_id,
-                        )
-                        yield encoder.encode(item_local)
+                        for shaped in shaper.reshape(item_local):
+                            _stamp_correlation_ids(
+                                shaped,
+                                thread_id=input_data.thread_id,
+                                run_id=input_data.run_id,
+                            )
+                            yield encoder.encode(shaped)
 
                     # Budget exhausted: exit regardless of what the
                     # current pass produced. Log only when we cut a
@@ -1550,13 +1571,13 @@ async def _run_flow_event_stream(
                 # fields (see _stamp_correlation_ids). RUN_STARTED /
                 # RUN_FINISHED always do; future correlated events are covered
                 # automatically.
-                _stamp_correlation_ids(
-                    item,
-                    thread_id=input_data.thread_id,
-                    run_id=input_data.run_id,
-                )
-
-                yield encoder.encode(item)
+                for shaped in shaper.reshape(item):
+                    _stamp_correlation_ids(
+                        shaped,
+                        thread_id=input_data.thread_id,
+                        run_id=input_data.run_id,
+                    )
+                    yield encoder.encode(shaped)
 
         except _KickoffCancelled:
             # Kickoff task was cancelled externally (not by our teardown path,
@@ -1575,6 +1596,8 @@ async def _run_flow_event_stream(
                 # the client-facing message all agree on "kickoff".
                 f"CrewAI kickoff was cancelled"
             )
+            for _pending in shaper.flush():
+                yield encoder.encode(_pending)
             yield encoder.encode(
                 RunErrorEvent(
                     message=message,
@@ -1603,6 +1626,8 @@ async def _run_flow_event_stream(
                 f"thread={input_data.thread_id} run={input_data.run_id}: "
                 f"CrewAI flow exceeded ceiling={ceiling_display}"
             )
+            for _pending in shaper.flush():
+                yield encoder.encode(_pending)
             yield encoder.encode(
                 RunErrorEvent(
                     message=message,
@@ -1637,6 +1662,8 @@ async def _run_flow_event_stream(
                 f"CrewAI upstream timeout during kickoff "
                 f"(ceiling={ceiling_display} did not fire)"
             )
+            for _pending in shaper.flush():
+                yield encoder.encode(_pending)
             yield encoder.encode(
                 RunErrorEvent(
                     message=message,
@@ -1666,6 +1693,8 @@ async def _run_flow_event_stream(
             # ``^[A-Z][A-Z0-9_]+$`` convention peer events follow and break
             # downstream regex-matchers.
             sanitized_name = _sanitize_exception_code(type(e).__name__)
+            for _pending in shaper.flush():
+                yield encoder.encode(_pending)
             yield encoder.encode(
                 RunErrorEvent(
                     message=message,
@@ -1807,6 +1836,7 @@ async def _run_flow_frame_stream(
     timeout: float | None,
     checkpoint_kwargs: dict | None = None,
     emit_raw_events: bool = False,
+    emission_shape: str = _DEFAULT_EMISSION_SHAPE,
 ):
     """StreamFrame-path driver: drive ``flow.astream`` and yield encoded AG-UI
     events.
@@ -1854,6 +1884,7 @@ async def _run_flow_frame_stream(
         thread_id=input_data.thread_id,
         run_id=input_data.run_id,
         state_provider=lambda: getattr(flow_copy, "state", {}),
+        emission_shape=emission_shape,
     )
     # Raw-event lookup buffer, populated by our scoped sink below. Keyed by
     # ``event.event_id`` (== ``StreamFrame.id``). Only OUTER-flow events land
@@ -2105,6 +2136,8 @@ async def _run_flow_frame_stream(
                 f"thread={input_data.thread_id} run={input_data.run_id}: "
                 f"CrewAI flow exceeded ceiling={ceiling_display}"
             )
+            for _pending in translator.close_pending():
+                yield encoder.encode(_pending)
             yield encoder.encode(
                 RunErrorEvent(
                     message=message,
@@ -2132,6 +2165,8 @@ async def _run_flow_frame_stream(
                 f"CrewAI upstream timeout during kickoff "
                 f"(ceiling={ceiling_display} did not fire)"
             )
+            for _pending in translator.close_pending():
+                yield encoder.encode(_pending)
             yield encoder.encode(
                 RunErrorEvent(
                     message=message,
@@ -2151,6 +2186,8 @@ async def _run_flow_frame_stream(
                 f"CrewAI flow failed; see server logs"
             )
             sanitized_name = _sanitize_exception_code(type(e).__name__)
+            for _pending in translator.close_pending():
+                yield encoder.encode(_pending)
             yield encoder.encode(
                 RunErrorEvent(
                     message=message,
@@ -2185,6 +2222,7 @@ def _run_flow_stream(
     timeout: float | None,
     checkpoint_kwargs: dict | None = None,
     emit_raw_events: bool = False,
+    emission_shape: str = _DEFAULT_EMISSION_SHAPE,
 ):
     """Select the StreamFrame path (crewai >= 1.6 + a real ``astream`` flow) or
     the legacy bus-listener path, returning the chosen async generator.
@@ -2206,6 +2244,7 @@ def _run_flow_stream(
             timeout=timeout,
             checkpoint_kwargs=checkpoint_kwargs,
             emit_raw_events=emit_raw_events,
+            emission_shape=emission_shape,
         )
     return _run_flow_event_stream(
         flow_copy=flow_copy,
@@ -2215,6 +2254,7 @@ def _run_flow_stream(
         timeout=timeout,
         checkpoint_kwargs=checkpoint_kwargs,
         emit_raw_events=emit_raw_events,
+        emission_shape=emission_shape,
     )
 
 
@@ -2224,14 +2264,21 @@ def add_crewai_flow_fastapi_endpoint(
     path: str = "/",
     *,
     emit_raw_events: bool | None = None,
+    emission_shape: str | None = None,
 ):
     """Adds a CrewAI endpoint to the FastAPI app.
 
+    ``emission_shape`` selects the wire shape for text / tool-call output:
+    ``"triples"`` (START/CONTENT/END, the default) or ``"chunks"`` (the previous
+    CHUNK form) — ``None`` reads ``AGUI_CREWAI_EMISSION_SHAPE``.
+
     ``emit_raw_events`` opts into RAW passthrough: the crewai events this bridge does
     not map (its llm / agent / task / tool channels, nested-flow lifecycle, internals)
-    are mirrored onto AG-UI ``RAW`` events. Off by default. Resolved at registration,
-    so a non-bool raises here rather than per request; ``None`` reads
+    are mirrored onto AG-UI ``RAW`` events. Off by default; ``None`` reads
     ``AGUI_CREWAI_EMIT_RAW_EVENTS``.
+
+    Both resolve at registration, so a bad value fails once at startup rather than
+    per request.
     """
     global GLOBAL_EVENT_LISTENER # pylint: disable=global-statement
 
@@ -2256,6 +2303,7 @@ def add_crewai_flow_fastapi_endpoint(
     # Resolved HERE, not per request: a wrong-typed argument should fail once at
     # startup rather than on every call.
     resolved_emit_raw_events = _resolve_emit_raw_events(emit_raw_events)
+    resolved_emission_shape = _resolve_emission_shape(emission_shape)
 
     @app.post(path)
     async def agentic_chat_endpoint(input_data: RunAgentInput, request: Request):
@@ -2293,6 +2341,7 @@ def add_crewai_flow_fastapi_endpoint(
                 timeout=timeout,
                 checkpoint_kwargs=checkpoint_kwargs,
                 emit_raw_events=resolved_emit_raw_events,
+                emission_shape=resolved_emission_shape,
             ),
             media_type=encoder.get_content_type(),
         )
@@ -2304,6 +2353,7 @@ def add_crewai_crew_fastapi_endpoint(
     path: str = "/",
     *,
     emit_raw_events: bool | None = None,
+    emission_shape: str | None = None,
 ):
     """Adds a CrewAI crew endpoint to the FastAPI app.
 
@@ -2325,6 +2375,7 @@ def add_crewai_crew_fastapi_endpoint(
         GLOBAL_EVENT_LISTENER = FastAPICrewFlowEventListener()
 
     resolved_emit_raw_events = _resolve_emit_raw_events(emit_raw_events)
+    resolved_emission_shape = _resolve_emission_shape(emission_shape)
 
     _cached_flow = None
     # Dedicated per-endpoint lock so two concurrent first-requests cannot
@@ -2375,6 +2426,7 @@ def add_crewai_crew_fastapi_endpoint(
                 timeout=timeout,
                 checkpoint_kwargs=checkpoint_kwargs,
                 emit_raw_events=resolved_emit_raw_events,
+                emission_shape=resolved_emission_shape,
             ),
             media_type=encoder.get_content_type(),
         )

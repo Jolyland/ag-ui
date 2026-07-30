@@ -3,6 +3,7 @@ Streaming and state helpers (copilotkit_stream and related utilities) for the Cr
 """
 
 import copy
+import logging
 import uuid
 from dataclasses import dataclass
 from typing import (
@@ -38,6 +39,8 @@ from .events import (
   BridgedStateSnapshotEvent
 )
 from .utils import yield_control
+
+_LOGGER = logging.getLogger(__name__)
 
 class CopilotKitProperties(BaseModel):
     """CopilotKit properties"""
@@ -308,13 +311,15 @@ async def _copilotkit_stream_custom_stream_wrapper(response: CustomStreamWrapper
     flow = flow_context.get(None)
 
     message_id: Optional[str] = None
-    tool_call_id: str = ""
     content = ""
     created = 0
     model = ""
     system_fingerprint = ""
     finish_reason=None
-    all_tool_calls = []
+    # Tool calls keyed by the delta's ``index`` (litellm/OpenAI stream each parallel
+    # call under its own stable index). Reading only ``tool_calls[0]`` lost parallel
+    # calls; keying by index keeps them apart.
+    tool_calls_by_index: dict[Any, dict] = {}
 
     async for chunk in response:
         if message_id is None:
@@ -338,36 +343,75 @@ async def _copilotkit_stream_custom_stream_wrapper(response: CustomStreamWrapper
             # yield control to the event loop
             await yield_control()
 
-        # Stream tool calls
-        tool_calls = chunk["choices"][0]["delta"]["tool_calls"] or None
-        tool_call_id = tool_calls[0].id if tool_calls is not None else None
-        tool_call_arguments = tool_calls[0].function["arguments"] if tool_calls is not None else None
-        tool_call_name = tool_calls[0].function["name"] if tool_calls is not None else None
-
-        if tool_call_id is not None:
-            all_tool_calls.append(
-                {
-                    "id": tool_call_id,
-                    "name": tool_call_name,
-                    "arguments": "",
-                }
+        # Stream tool calls. Every entry in the delta is processed, not just the
+        # first, so parallel calls in one delta are not lost.
+        for position, tool_call_delta in enumerate(
+            chunk["choices"][0]["delta"]["tool_calls"] or []
+        ):
+            index = getattr(tool_call_delta, "index", None)
+            try:
+                index = position if index is None else int(index)
+            except (TypeError, ValueError):
+                index = position
+            function = getattr(tool_call_delta, "function", None) or {}
+            delta_id = getattr(tool_call_delta, "id", None)
+            delta_name = (
+                function.get("name") if hasattr(function, "get")
+                else getattr(function, "name", None)
+            )
+            tool_call_arguments = (
+                function.get("arguments") if hasattr(function, "get")
+                else getattr(function, "arguments", None)
             )
 
-        # Checked on whichever chunk carries the name (some providers stream the
-        # tool id and name in separate deltas), not only the id-bearing chunk.
-        if tool_call_name is not None:
-            _mark_predicted_tool_streamed(flow, tool_call_name)
+            # Checked on whichever delta carries the name (some providers stream the
+            # tool id and name separately), not only the id-bearing one.
+            if delta_name is not None:
+                _mark_predicted_tool_streamed(flow, delta_name)
 
-        if tool_call_arguments is not None:
-            # add to the current tool call
-            all_tool_calls[-1]["arguments"] += tool_call_arguments
+            entry = tool_calls_by_index.get(index)
+            if entry is None:
+                if delta_id is None and delta_name is None and tool_call_arguments is None:
+                    # A truly empty delta (a bare ``{"index": n}``) carries nothing:
+                    # creating an entry would manufacture a phantom call. A delta
+                    # with ARGUMENTS but no identity yet DOES open an entry so the
+                    # buffered prefix is not lost when the id/name arrive later.
+                    continue
+                entry = {"id": delta_id, "name": delta_name, "arguments": ""}
+                tool_calls_by_index[index] = entry
+            else:
+                if delta_id is not None:
+                    entry["id"] = delta_id
+                if delta_name is not None:
+                    entry["name"] = delta_name
+            if tool_call_arguments is not None:
+                entry["arguments"] += tool_call_arguments
+
+            # Emit only once both id and name are known: the triples shaper needs
+            # both to open a TOOL_CALL_START, and it stamps the ACCUMULATED id on
+            # every chunk so a provider that splits identity across deltas still
+            # streams (rather than shipping unattachable id-less chunks).
+            if entry["id"] is None or entry["name"] is None:
+                continue
+            if not entry.get("streamed"):
+                # First emit for this call. If argument fragments arrived on the
+                # earlier (identity-less) deltas, stream the ACCUMULATED prefix now,
+                # not just this delta, so the live TOOL_CALL_ARGS match the final
+                # ModelResponse.
+                entry["streamed"] = True
+                delta_out = entry["arguments"] or None
+            else:
+                delta_out = tool_call_arguments
             crewai_event_bus.emit(
                 flow,
                 BridgedToolCallChunkEvent(
                     type=EventType.TOOL_CALL_CHUNK,
-                    tool_call_id=tool_call_id,
-                    tool_call_name=tool_call_name,
-                    delta=tool_call_arguments,
+                    tool_call_id=entry["id"],
+                    tool_call_name=entry["name"],
+                    delta=delta_out,
+                    # Set, not just forwarded: without a parent, apply/default.ts
+                    # creates a separate assistant message per tool call.
+                    parent_message_id=message_id,
                 )
             )
             # yield control to the event loop
@@ -382,6 +426,16 @@ async def _copilotkit_stream_custom_stream_wrapper(response: CustomStreamWrapper
         if finish_reason is not None:
             break
 
+    incomplete = [
+        e for e in tool_calls_by_index.values()
+        if e["id"] is None or e["name"] is None
+    ]
+    if incomplete:
+        _LOGGER.error(
+            "ag-ui-crewai dropped %d incomplete tool call(s) that never received "
+            "both an id and a name",
+            len(incomplete),
+        )
     tool_calls = [
         ChatCompletionMessageToolCall(
             function=LiteLLMFunction(
@@ -391,7 +445,10 @@ async def _copilotkit_stream_custom_stream_wrapper(response: CustomStreamWrapper
             id=tool_call["id"],
             type="function"
         )
-        for tool_call in all_tool_calls
+        # Insertion order preserves the provider's ordering; keys are
+        # heterogeneous so are not sortable.
+        for tool_call in tool_calls_by_index.values()
+        if tool_call["id"] is not None and tool_call["name"] is not None
     ]
     return ModelResponse(
         id=message_id,
