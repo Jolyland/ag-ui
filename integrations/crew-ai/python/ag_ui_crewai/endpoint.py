@@ -34,6 +34,7 @@ from ._capabilities import (
 from ._checkpoint import build_checkpoint_kwargs
 from ._frames import StreamFrameTranslator, CREW_AGENT_LIFECYCLE_TYPES
 from ._config import resolve_emit_raw_events as _resolve_emit_raw_events
+from ._memory import apply_thread_memory_scope
 from ._frames import is_recognized_event, log_raw_loss, raw_event_for
 from .mcp import is_mcp_event, register_mcp_listeners, translate_mcp_event
 from .attribution import flat_method_attribution
@@ -2262,6 +2263,11 @@ def add_crewai_flow_fastapi_endpoint(
         """Agentic chat endpoint"""
 
         flow_copy = _copy_flow(flow)
+        # Copying the flow does NOT isolate crew memory: crewai's memory lives in
+        # a shared on-disk store namespaced by crew name, so every threadId would
+        # otherwise read and write the same namespace. Scope it here, before a run
+        # driver is selected, so both drivers are covered.
+        apply_thread_memory_scope(flow_copy, input_data.thread_id)
 
         # Get the accept header from the request
         accept_header = request.headers.get("accept")
@@ -2348,6 +2354,11 @@ def add_crewai_crew_fastapi_endpoint(
         """Crew chat endpoint with deferred initialization."""
         flow = await _get_flow()
         flow_copy = _copy_flow(flow)
+        # See the note in ``add_crewai_flow_fastapi_endpoint``. This is the path
+        # the reported ``Crew(memory=True)`` leak was filed against: the cached
+        # ``ChatWithCrewFlow`` holds one crew, pinned by reference into every
+        # request's copy, so the scope view is what separates the threads.
+        apply_thread_memory_scope(flow_copy, input_data.thread_id)
 
         accept_header = request.headers.get("accept")
         encoder = EventEncoder(accept=accept_header)
