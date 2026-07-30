@@ -26,7 +26,7 @@ DEFAULT_EMIT_RAW_EVENTS = False
 
 EMIT_RAW_EVENTS_ENV_VAR = "AGUI_CREWAI_EMIT_RAW_EVENTS"
 
-# Per-thread crew-memory isolation ships ON: sharing one memory namespace across
+# Per-thread memory isolation (crew and agent) ships ON: sharing one namespace across
 # every AG-UI ``threadId`` leaks one chat's remembered facts into another, which
 # is a privacy bug rather than a feature. The opt-out exists because a
 # deployment may WANT one durable knowledge base behind every chat; turning it
